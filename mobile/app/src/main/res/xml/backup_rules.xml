@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="rootfs/" />
+    <exclude domain="file" path="session/" />
+    <exclude domain="file" path="app_webview/" />
+    <exclude domain="file" path="state.json" />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+</full-backup-content>

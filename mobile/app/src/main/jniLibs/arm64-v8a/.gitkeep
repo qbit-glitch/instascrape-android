@@ -1,0 +1,14 @@
+# Drop the statically-linked PRoot binary here as `proot` (no extension).
+# Recommended sources:
+#   1. Termux's prebuilt:  https://packages.termux.dev/apt/termux-main/pool/main/p/proot/  (extract from .deb)
+#   2. Build from source:  https://github.com/proot-me/proot — `make -C src` after installing deps.
+#
+# Required: ELF aarch64, statically linked or with all musl/glibc deps satisfiable inside the
+# packaged APK. The Android packaging system will strip and copy this to /data/app/.../lib/arm64/
+# at install time, where it's executable.
+#
+# Build verification:
+#   file proot
+#     proot: ELF 64-bit LSB executable, ARM aarch64, ...
+#   ./proot --version
+#     proot v5.4.0

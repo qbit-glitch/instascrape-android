@@ -1,0 +1,33 @@
+<resources>
+    <string name="app_name">InstaScrape</string>
+
+    <!-- Home -->
+    <string name="home_handle_label">Instagram handle</string>
+    <string name="home_handle_hint">e.g. _woonyyyy</string>
+    <string name="home_count_label">Posts to download</string>
+    <string name="home_folder_label">Save to</string>
+    <string name="home_folder_pick">Choose folder…</string>
+    <string name="home_start">Start</string>
+
+    <!-- Setup -->
+    <string name="setup_title">First-time setup</string>
+    <string name="setup_subtitle">Downloading Linux runtime. One-time only.</string>
+
+    <!-- Login -->
+    <string name="login_title">Log in to Instagram</string>
+    <string name="login_subtitle">We capture your session cookie to fetch posts. It never leaves your device.</string>
+
+    <!-- Progress -->
+    <string name="progress_title">Scraping…</string>
+    <string name="progress_cancel">Cancel</string>
+
+    <!-- Gallery -->
+    <string name="gallery_title">Downloaded</string>
+    <string name="gallery_export">Export to selected folder</string>
+
+    <!-- Service -->
+    <string name="notif_channel_scrape">Scrape jobs</string>
+    <string name="notif_channel_scrape_desc">Notifications for active scrape downloads.</string>
+    <string name="notif_scrape_title">Downloading from %1$s</string>
+    <string name="notif_scrape_text">%1$d / %2$d posts</string>
+</resources>

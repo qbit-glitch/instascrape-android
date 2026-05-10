@@ -8,6 +8,7 @@
 #     ./run.sh <username> <max-posts>      # cap to N posts
 #     ./run.sh <username> <max-posts> --watch     # show the browser
 #     ./run.sh <username> <max-posts> --slow      # slower delays (rate-limit safe)
+#     ./run.sh <username> <max-posts> --reels     # only re-download reels (force)
 
 set -euo pipefail
 
@@ -23,7 +24,7 @@ PY=venv/bin/python
 case "${1:-}" in
     "")
         echo "Usage: $0 login            (one-time login)"
-        echo "       $0 <username> [max-posts] [--watch] [--slow]"
+        echo "       $0 <username> [max-posts] [--watch] [--slow] [--reels]"
         exit 1
         ;;
     login)
@@ -40,6 +41,7 @@ for arg in "$@"; do
     case "$arg" in
         --watch) EXTRA+=(--no-headless) ;;
         --slow)  EXTRA+=(--delay 1.0 --post-delay 5.0) ;;
+        --reels) EXTRA+=(--reels-only) ;;
         *)       EXTRA+=("$arg") ;;
     esac
 done

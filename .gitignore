@@ -7,3 +7,20 @@ images/
 venv/
 posts/
 .claude/
+.DS_Store
+
+# Android build artifacts
+mobile/.gradle/
+mobile/build/
+mobile/app/build/
+mobile/rootfs/out/
+mobile/keystore.properties
+*.jks
+*.keystore
+
+# Local Instagram session material. Never commit or bundle user cookies.
+state.json
+*.state.json
+cookies.txt
+*.cookies.txt
+*.enc

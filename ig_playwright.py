@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import re
+import shutil
 import sys
 import time
 import urllib.request
@@ -47,15 +49,56 @@ from scrape_posts import (
 )
 
 PROFILE_URL = "https://www.instagram.com/{user}/"
+REELS_TAB_URL = "https://www.instagram.com/{user}/reels/"
 POST_URL = "https://www.instagram.com{path}"  # path includes leading slash
 
 
 # ---------- session management ----------
 
+def _prepare_chromium_tmp() -> None:
+    """Remove stale Chromium singleton/profile dirs from the bound /tmp.
+
+    On Android PRoot, /tmp is a bind to app-private storage. Chromium's
+    ProcessSingleton uses pathname Unix sockets there, so stale dirs or long
+    translated paths can make launch fail before Playwright gets control.
+    """
+    tmp = Path(os.environ.get("TMPDIR") or "/tmp")
+    tmp.mkdir(parents=True, exist_ok=True)
+    for pattern in ("org.chromium.Chromium.*", "playwright_chromiumdev_profile-*"):
+        for path in tmp.glob(pattern):
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _chromium_launch_options(headless: bool) -> dict:
+    """Return Playwright launch options, honoring a packaged Chromium when provided."""
+    _prepare_chromium_tmp()
+    opts: dict = {
+        "headless": headless,
+        "args": [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--no-zygote",
+            "--single-process",
+            "--disable-crash-reporter",
+        ],
+    }
+    executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+    if executable:
+        opts["executable_path"] = executable
+    return opts
+
 async def cmd_login(args: argparse.Namespace) -> None:
     """Open a real browser window so the user logs in, then save storage state."""
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=False)
+        browser = await pw.chromium.launch(**_chromium_launch_options(headless=False))
         context = await browser.new_context()
         page = await context.new_page()
         await page.goto("https://www.instagram.com/accounts/login/")
@@ -74,13 +117,22 @@ async def cmd_login(args: argparse.Namespace) -> None:
 
 # ---------- profile -> post URLs ----------
 
-async def collect_post_paths(page: Page, max_posts: int) -> list[str]:
-    """Scroll the profile and collect unique post paths (/<user>/p/<sc>/)."""
+async def _scroll_collect(
+    page: Page,
+    max_posts: int,
+    type_filter: str | None = None,
+) -> list[str]:
+    """Scroll the current page and collect unique post/reel paths.
+
+    type_filter: when set to 'reel', only `/reel/<sc>/` paths are kept;
+    otherwise both posts and reels are collected.
+    """
     seen: set[str] = set()
     last_count = 0
     stable_rounds = 0
+    first_seen_deadline = time.monotonic() + 20.0
 
-    while len(seen) < max_posts and stable_rounds < 3:
+    while len(seen) < max_posts:
         anchors = await page.eval_on_selector_all(
             "a[href*='/p/'], a[href*='/reel/']",
             "els => els.map(a => a.getAttribute('href'))",
@@ -89,19 +141,47 @@ async def collect_post_paths(page: Page, max_posts: int) -> list[str]:
             if not href:
                 continue
             m = POST_PATTERN.search(href)
-            if m:
-                seen.add(f"/{m['profile']}/{m['type']}/{m['shortcode']}/")
+            if not m:
+                continue
+            if type_filter and m["type"] != type_filter:
+                continue
+            seen.add(f"/{m['profile']}/{m['type']}/{m['shortcode']}/")
 
         if len(seen) == last_count:
             stable_rounds += 1
         else:
             stable_rounds = 0
+        should_stop = stable_rounds >= 3 and (
+            bool(seen) or time.monotonic() >= first_seen_deadline
+        )
         last_count = len(seen)
+        if should_stop:
+            break
 
         await page.mouse.wheel(0, 4000)
         await page.wait_for_timeout(900)
 
     return sorted(seen)[:max_posts]
+
+
+async def collect_post_paths(page: Page, max_posts: int) -> list[str]:
+    """Collect unique post paths from the currently-loaded profile page."""
+    return await _scroll_collect(page, max_posts)
+
+
+async def collect_reel_paths(page: Page, user: str, max_posts: int) -> list[str]:
+    """Visit the dedicated reels tab and collect every reel path.
+
+    The main profile grid only shows reels that the user also published as
+    posts. Reel-only content lives at /<user>/reels/.
+    """
+    await page.goto(
+        REELS_TAB_URL.format(user=user),
+        wait_until="domcontentloaded",
+        timeout=30_000,
+    )
+    await page.wait_for_timeout(4000)
+    return await _scroll_collect(page, max_posts, type_filter="reel")
 
 
 # ---------- post -> carousel image URLs ----------
@@ -153,20 +233,78 @@ async def _article_post_images(page: Page) -> list[str]:
     )
 
 
-async def collect_post_images(page: Page, path: str, max_slides: int = 20) -> list[str]:
-    """Open a post and collect every carousel slide image URL.
+async def _og_image(page: Page) -> str | None:
+    """Return the og:image URL from <head>, or None if missing."""
+    return await page.evaluate(
+        """() => {
+            const m = document.querySelector('meta[property="og:image"]');
+            return m ? m.getAttribute('content') : null;
+        }"""
+    )
 
-    Strategy: pull every image from the main <article> first (Instagram
-    pre-renders short carousels). Then click Next a few times to surface
-    any lazy-loaded slides on long carousels, deduping by URL basename.
+
+_VIDEO_URL_PATTERN = re.compile(
+    r'"video_versions"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"([^"]+)"',
+    re.DOTALL,
+)
+
+
+async def _extract_video_urls(page: Page) -> list[str]:
+    """Extract progressive-download MP4 URLs from embedded post JSON.
+
+    Instagram embeds post data in a <script> tag containing a
+    `video_versions` array. The first URL in each array is the highest
+    quality (typically 720p). We also dedupe across the page to handle
+    mixed carousels (multiple videos) without double-counting.
+
+    Note: a reel page also includes sidebar 'related reels' in its JSON,
+    so we accept multiple — they all belong to the user and will dedupe
+    cleanly by URL basename later. The first one is the main reel.
     """
-    await page.goto(POST_URL.format(path=path), wait_until="domcontentloaded")
-    try:
-        await page.wait_for_selector(
-            f"img[src*='{POST_MEDIA_MARKER}']", timeout=15_000
-        )
-    except PWTimeout:
-        return []
+    import json as _json
+    scripts = await page.eval_on_selector_all(
+        "script", "els => els.map(e => e.textContent || '')"
+    )
+    urls: list[str] = []
+    seen: set[str] = set()
+    for body in scripts:
+        if "video_versions" not in body:
+            continue
+        for m in _VIDEO_URL_PATTERN.finditer(body):
+            raw = m.group(1)
+            try:
+                url = _json.loads(f'"{raw}"')  # decodes \/ & %3D etc.
+            except _json.JSONDecodeError:
+                url = raw.replace("\\/", "/")
+            if url and url not in seen:
+                seen.add(url)
+                urls.append(url)
+    return urls
+
+
+async def collect_post_images(page: Page, path: str, max_slides: int = 20) -> list[str]:
+    """Open a post and collect every media URL (image slides AND videos).
+
+    - Image posts and carousels: walk up from the Next button and pull all
+      post-media <img> elements in scope; click Next to surface lazy-loaded
+      slides.
+    - Videos and Reels: parse the embedded `video_versions` JSON in
+      <script> tags to get the progressive-download MP4 URL. (The network
+      <video> element uses a blob: src and IG serves DASH segments, so
+      sniffing requests yields useless fragments — the JSON URL is the
+      single-file MP4.)
+    - Reel pages skip the image scope-walk (it would only find sidebar
+      suggestions). The reel cover is taken from og:image.
+    """
+    is_reel = "/reel/" in path
+
+    await page.goto(
+        POST_URL.format(path=path),
+        wait_until="domcontentloaded",
+        timeout=30_000,
+    )
+    # Wait long enough for IG to inject the post JSON.
+    await page.wait_for_timeout(3500 if is_reel else 1500)
 
     urls: list[str] = []
     seen_basename: set[str] = set()
@@ -181,10 +319,26 @@ async def collect_post_images(page: Page, path: str, max_slides: int = 20) -> li
                 added += 1
         return added
 
-    # First pass: whatever the article currently has.
+    if is_reel:
+        # Reel cover thumbnail.
+        cover = await _og_image(page)
+        if cover:
+            _ingest([cover])
+        # Main reel video (first URL is the highest-quality version on IG).
+        videos = await _extract_video_urls(page)
+        if videos:
+            _ingest([videos[0]])
+        return urls
+
+    # Image post / carousel.
+    try:
+        await page.wait_for_selector(
+            f"img[src*='{POST_MEDIA_MARKER}']", timeout=15_000
+        )
+    except PWTimeout:
+        pass
     _ingest(await _article_post_images(page))
 
-    # Top-up pass for lazy-loaded slides on long carousels.
     next_btn: Locator = page.locator("button[aria-label='Next']")
     for _ in range(max_slides):
         try:
@@ -196,19 +350,31 @@ async def collect_post_images(page: Page, path: str, max_slides: int = 20) -> li
         await page.wait_for_timeout(450)
         added = _ingest(await _article_post_images(page))
         if added == 0:
-            # No new slides surfaced; carousel is exhausted.
             break
+
+    # Mixed-media carousels: a slide can be a video. Pull any embedded
+    # video URLs and dedupe — the JSON for a /p/ post lists all carousel
+    # children so we naturally pick up the videos that aren't <img>.
+    _ingest(await _extract_video_urls(page))
 
     return urls
 
 
 # ---------- driver ----------
 
-async def cmd_scrape(args: argparse.Namespace) -> None:
+def _configure_page(page: Page) -> None:
+    page.set_default_timeout(15_000)
+    page.set_default_navigation_timeout(30_000)
+
+
+async def cmd_scrape(args: argparse.Namespace) -> int | None:
     state = Path(args.state)
     if not state.exists():
         print(f"[scrape] missing session state: {state}. Run 'login' first.", file=sys.stderr)
         sys.exit(2)
+
+    post_delay_ms = _post_delay_ms(args)
+    print(f"[scrape] post delay: {post_delay_ms} ms", file=sys.stderr)
 
     out_dir = Path(args.out) / args.profile
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -219,17 +385,52 @@ async def cmd_scrape(args: argparse.Namespace) -> None:
             context: BrowserContext = browser.contexts[0] if browser.contexts else await browser.new_context()
             await context.add_cookies(_cookies_from_state(state))
         else:
-            browser = await pw.chromium.launch(headless=args.headless)
+            browser = await pw.chromium.launch(**_chromium_launch_options(headless=args.headless))
             context = await browser.new_context(storage_state=str(state))
 
         page = await context.new_page()
+        _configure_page(page)
 
-        print(f"[scrape] visiting profile @{args.profile}", file=sys.stderr)
-        await page.goto(PROFILE_URL.format(user=args.profile), wait_until="domcontentloaded")
-        await page.wait_for_timeout(2000)
+        if args.reels_only:
+            print(f"[scrape] reels tab @{args.profile}/reels/", file=sys.stderr)
+            post_paths = await collect_reel_paths(page, args.profile, args.max_posts)
+            print(f"[scrape] --reels-only: found {len(post_paths)} reels", file=sys.stderr)
+        else:
+            print(f"[scrape] visiting profile @{args.profile}", file=sys.stderr)
+            await page.goto(
+                PROFILE_URL.format(user=args.profile),
+                wait_until="domcontentloaded",
+                timeout=30_000,
+            )
+            await page.wait_for_timeout(4000)
+            grid_paths = await collect_post_paths(page, args.max_posts)
+            print(f"[scrape] grid: {len(grid_paths)} posts", file=sys.stderr)
 
-        post_paths = await collect_post_paths(page, args.max_posts)
-        print(f"[scrape] found {len(post_paths)} posts", file=sys.stderr)
+            # Reel-only content (not on the main grid) lives at /<user>/reels/.
+            reel_paths = await collect_reel_paths(page, args.profile, args.max_posts)
+            print(f"[scrape] reels tab: {len(reel_paths)} reels", file=sys.stderr)
+
+            seen: set[str] = set()
+            post_paths = []
+            for p in grid_paths + reel_paths:
+                if p not in seen:
+                    seen.add(p)
+                    post_paths.append(p)
+            post_paths = post_paths[:args.max_posts]
+            print(f"[scrape] merged: {len(post_paths)} unique posts", file=sys.stderr)
+
+        if not post_paths and args.max_posts > 0:
+            print(
+                "ERROR: no posts found. Check the Instagram handle, session login, "
+                "and whether the account is private or accessible.",
+                file=sys.stderr,
+            )
+            await browser.close()
+            return 3
+
+        # --reels-only implies force redownload, since the typical use case
+        # is refreshing previously-bad reel artifacts that exist on disk.
+        force = args.force or args.reels_only
 
         # Use one downloader opener (no cookies needed for CDN).
         opener = build_opener(None)
@@ -237,8 +438,30 @@ async def cmd_scrape(args: argparse.Namespace) -> None:
         for i, path in enumerate(post_paths, 1):
             shortcode = path.rstrip("/").rsplit("/", 1)[-1]
             print(f"[{i}/{len(post_paths)}] {shortcode}", file=sys.stderr)
+
+            # In reels-only mode, sweep stale artifacts from earlier (broken)
+            # runs so they don't linger alongside the fresh download.
+            if args.reels_only:
+                for stale in out_dir.glob(f"{shortcode}_*"):
+                    stale.unlink(missing_ok=True)
+
             try:
-                urls = await collect_post_images(page, path)
+                urls = await asyncio.wait_for(
+                    collect_post_images(page, path),
+                    timeout=args.post_timeout,
+                )
+            except asyncio.TimeoutError:
+                print(
+                    f"  WARN: timed out collecting media for {shortcode}; skipping",
+                    file=sys.stderr,
+                )
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+                page = await context.new_page()
+                _configure_page(page)
+                continue
             except Exception as e:
                 print(f"  ERROR: {e}", file=sys.stderr)
                 continue
@@ -247,19 +470,29 @@ async def cmd_scrape(args: argparse.Namespace) -> None:
             for j, url in enumerate(urls, 1):
                 fname = _filename_for(url, prefix=f"{shortcode}_{j:02d}_")
                 dest = out_dir / fname
-                if dest.exists() and not args.force:
+                if dest.exists() and not force:
                     continue
+                tmp = dest.with_name(f"{dest.name}.part")
+                tmp.unlink(missing_ok=True)
                 try:
                     with opener.open(url, timeout=60) as r:
-                        dest.write_bytes(r.read())
+                        tmp.write_bytes(r.read())
+                    tmp.replace(dest)
                     print(f"  saved {fname}", file=sys.stderr)
                 except Exception as e:
+                    tmp.unlink(missing_ok=True)
                     print(f"  FAIL {fname}: {e}", file=sys.stderr)
                 await page.wait_for_timeout(int(args.delay * 1000))
 
-            await page.wait_for_timeout(int(args.post_delay * 1000))
+            await page.wait_for_timeout(post_delay_ms)
 
         await browser.close()
+
+
+def _post_delay_ms(args: argparse.Namespace) -> int:
+    if args.post_delay_ms is not None:
+        return max(0, int(args.post_delay_ms))
+    return max(0, int(round(args.post_delay * 1000)))
 
 
 def _cookies_from_state(state_path: Path) -> list[dict]:
@@ -287,12 +520,22 @@ def main() -> None:
     ps.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True)
     ps.add_argument("--cdp", help="Connect to existing CDP endpoint (e.g. ws://127.0.0.1:9222)")
     ps.add_argument("--delay", type=float, default=0.4, help="seconds between image downloads")
-    ps.add_argument("--post-delay", type=float, default=2.0, help="seconds between posts")
+    ps.add_argument("--post-delay", type=float, default=1.0, help="seconds between posts")
+    ps.add_argument("--post-delay-ms", type=int, default=None, help="milliseconds between posts; overrides --post-delay")
+    ps.add_argument("--post-timeout", type=float, default=45.0, help="seconds allowed to inspect one post")
     ps.add_argument("--force", action="store_true")
+    ps.add_argument(
+        "--reels-only",
+        action="store_true",
+        help="Only process /reel/ posts; force-redownload them (sweeps any stale "
+             "artifacts from previous runs of the same shortcodes).",
+    )
     ps.set_defaults(func=cmd_scrape)
 
     args = p.parse_args()
-    asyncio.run(args.func(args))
+    result = asyncio.run(args.func(args))
+    if isinstance(result, int):
+        sys.exit(result)
 
 
 if __name__ == "__main__":
